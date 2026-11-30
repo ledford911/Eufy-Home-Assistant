@@ -58,13 +58,16 @@ SESSION_SOCKET = os.environ.get("EUFY_SESSION_SOCKET", "/tmp/eufy_nvr_session.so
 HANDOFF_POLL = 0.5
 # Newest camera wins (off by default): a request that has waited this many seconds
 # for the NVR session asks the current camera to step aside. A camera that was just
-# stepped aside cannot take the session back for PREEMPT_COOLDOWN seconds, so two
-# viewers (or a source that keeps reconnecting) cannot ping-pong the NVR.
+# stepped aside cannot take the session back for PREEMPT_COOLDOWN seconds, nor while
+# the camera that bumped it is still being watched, so two viewers (or a source
+# that keeps reconnecting) cannot ping-pong the NVR. It still queues and gets the
+# session as soon as that newer viewer leaves.
 PREEMPT_SECONDS = max(0, min(int(os.environ.get("EUFY_PREEMPT_AFTER_SECONDS", "0") or 0), 120))
 PREEMPT_COOLDOWN = 30.0
 PREEMPT_FRESH = 3.0
 TAKEOVER_PATH = SESSION_LOCK_PATH.with_name("eufy-takeover.json")
 PREEMPTED_PATH = SESSION_LOCK_PATH.with_name("eufy-preempted.json")
+HOLDER_PATH = SESSION_LOCK_PATH.with_name("eufy-holder.json")
 HANDOFF_REPLY_TIMEOUT = 12.0
 PARK_TIMEOUT = 4.0
 
@@ -154,17 +157,35 @@ def _write_json(path: Path, data: dict) -> None:
         pass
 
 
-def recently_preempted(key: str, now: float | None = None) -> bool:
-    at = _read_json(PREEMPTED_PATH).get(key)
+def current_holder(now: float | None = None) -> str | None:
+    """The camera holding the NVR session, from its heartbeat (None if stale)."""
+    data = _read_json(HOLDER_PATH)
+    key, at = data.get("key"), data.get("at")
     now = time.time() if now is None else now
-    return isinstance(at, (int, float)) and now - at < PREEMPT_COOLDOWN
+    if isinstance(key, str) and isinstance(at, (int, float)) and 0 <= now - at < PREEMPT_FRESH:
+        return key
+    return None
 
 
-def mark_preempted(key: str, now: float | None = None) -> None:
+def recently_preempted(key: str, now: float | None = None) -> bool:
+    entry = _read_json(PREEMPTED_PATH).get(key)
+    now = time.time() if now is None else now
+    if isinstance(entry, (int, float)):
+        entry = {"at": entry}
+    if not isinstance(entry, dict) or not isinstance(entry.get("at"), (int, float)):
+        return False
+    if now - entry["at"] < PREEMPT_COOLDOWN:
+        return True
+    by = entry.get("by")
+    return isinstance(by, str) and current_holder(now) == by
+
+
+def mark_preempted(key: str, now: float | None = None, by: str | None = None) -> None:
     now = time.time() if now is None else now
     data = {k: v for k, v in _read_json(PREEMPTED_PATH).items()
-            if isinstance(v, (int, float)) and now - v < PREEMPT_COOLDOWN}
-    data[key] = now
+            if (v.get("at") if isinstance(v, dict) else v) is not None
+            and now - float(v.get("at") if isinstance(v, dict) else v) < 86400}
+    data[key] = {"at": now, "by": by} if by else {"at": now}
     _write_json(PREEMPTED_PATH, data)
 
 
@@ -186,9 +207,10 @@ def takeover_request(own_key: str, now: float | None = None) -> str | None:
 async def watch_takeover(own_key: str, stop_event: asyncio.Event) -> None:
     """While we hold the session, step aside when a newer camera asks for it."""
     while not stop_event.is_set():
+        _write_json(HOLDER_PATH, {"key": own_key, "at": time.time()})
         other = takeover_request(own_key)
         if other is not None:
-            mark_preempted(own_key)
+            mark_preempted(own_key, by=other)
             print(f"eufy supervisor: stepping aside for a newer request ({other})",
                   file=sys.stderr, flush=True)
             stop_event.set()

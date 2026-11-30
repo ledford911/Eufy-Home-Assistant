@@ -201,3 +201,16 @@ def test_other_waiters_leave_the_freed_session_to_the_requester(monkeypatch, tmp
         await task
         holder.release()
     asyncio.run(scenario())
+
+
+def test_bumped_camera_waits_while_the_newer_camera_is_watched(monkeypatch, tmp_path):
+    run = load_run(monkeypatch, tmp_path)
+    run.mark_preempted("old", now=1000.0, by="new")
+    assert run.recently_preempted("old", now=1010.0)                 # cooldown
+    run._write_json(run.HOLDER_PATH, {"key": "new", "at": 1100.0})
+    assert run.recently_preempted("old", now=1101.0)                 # newer still watched
+    assert not run.recently_preempted("old", now=1105.0)             # holder heartbeat gone
+    run._write_json(run.HOLDER_PATH, {"key": "other", "at": 1200.0})
+    assert not run.recently_preempted("old", now=1201.0)             # someone else holds it
+    run._write_json(run.PREEMPTED_PATH, {"legacy": 1000.0})
+    assert run.recently_preempted("legacy", now=1010.0)
