@@ -73,6 +73,7 @@ options:
   preempt_after_seconds: 0
   audio: false
   camera_controls: false
+  pad_groups_16x9: false
   token_refresh_hours: 6
   video_copy: false
   extra_lenses: ""
@@ -108,6 +109,8 @@ schema:
   audio: bool?
   # camera_controls: pan/tilt and zoom API on port 1986 (go2rtc login) for the live camera.
   camera_controls: bool?
+  # pad_groups_16x9: letterbox partial multi-view grids to 16:9 (some iOS players stall on wide crops).
+  pad_groups_16x9: bool?
   # token_refresh_hours: how often to re-login and refresh auth.json (the eufy token is ~1-day).
   token_refresh_hours: int(0,)?
   # video_copy: publish raw H.265 instead of transcoding to H.264 (lower CPU, but the browser live

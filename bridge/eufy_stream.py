@@ -549,7 +549,13 @@ async def main():
                     cols = max(slot % 3 for slot, _ch, _sensor in GROUP) + 1
                     rows = max(slot // 3 for slot, _ch, _sensor in GROUP) + 1
                     if (cols, rows) != (3, 3):
-                        vcodec = ["-vf", f"crop=iw*{cols}/3:ih*{rows}/3:0:0"] + vcodec
+                        vf = f"crop=iw*{cols}/3:ih*{rows}/3:0:0"
+                        if os.environ.get("EUFY_PAD_GROUPS_16X9") == "1":
+                            # Some players (iOS) stall on very wide/tall crops; letterbox
+                            # the crop back to a 16:9 frame.
+                            vf += (",pad=trunc(max(iw\\,ih*16/9)/2)*2:"
+                                   "trunc(max(ih\\,iw*9/16)/2)*2:(ow-iw)/2:(oh-ih)/2")
+                        vcodec = ["-vf", vf] + vcodec
             audio_rfd = None
             vin = ["-f", "hevc", "-r", "25", "-i", "pipe:"]
             ain, amap = [], []

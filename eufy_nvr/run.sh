@@ -42,6 +42,7 @@ export EUFY_PREEMPT_AFTER_SECONDS="$(bashio::config 'preempt_after_seconds' '0')
 export EUFY_CONTROL_PORT="1986"
 export EUFY_GO2RTC_CONFIG="${CONFIG_PATH}"
 if bashio::config.true 'camera_controls'; then export EUFY_CONTROL_SOCKET="/tmp/eufy_nvr_control.sock"; else unset EUFY_CONTROL_SOCKET; fi
+if bashio::config.true 'pad_groups_16x9'; then export EUFY_PAD_GROUPS_16X9=1; else unset EUFY_PAD_GROUPS_16X9; fi
 if bashio::config.true 'audio'; then export EUFY_AUDIO_CHN="auto"; else export EUFY_AUDIO_CHN="-1"; fi
 export EUFY_ICE_ALLOW="$(bashio::config 'ice_allow' '')"
 export EUFY_SESSION_LOCK="${STATE_DIR}/eufy-session.lock"
