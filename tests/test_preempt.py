@@ -151,3 +151,53 @@ def test_cooldown_lets_you_switch_back_soon(monkeypatch, tmp_path):
     assert run.PREEMPT_COOLDOWN == 30.0
     run.mark_preempted("1", now=1000.0)
     assert not run.recently_preempted("1", now=1031.0)
+
+
+def test_only_the_newest_waiter_asks_for_takeover(monkeypatch, tmp_path):
+    run = load_run(monkeypatch, tmp_path, preempt="1")
+
+    async def scenario():
+        holder = run.SessionGate(path=tmp_path / "s.lock", preempt_path=tmp_path / "s.preempt")
+        assert await holder.acquire(asyncio.Event()) is True
+        old = run.SessionGate(path=tmp_path / "s.lock", preempt_path=tmp_path / "s.preempt")
+        stop_old = asyncio.Event()
+        t_old = asyncio.create_task(old.acquire(stop_old, takeover_key="old"))
+        await asyncio.sleep(0.3)
+        new = run.SessionGate(path=tmp_path / "s.lock", preempt_path=tmp_path / "s.preempt")
+        stop_new = asyncio.Event()
+        t_new = asyncio.create_task(new.acquire(stop_new, takeover_key="new"))
+        await asyncio.sleep(1.4)            # old has waited 1.7 s, new 1.4 s
+        assert run.takeover_request("holder") == "new"
+        await asyncio.sleep(1.5)
+        assert run.takeover_request("holder") == "new"   # old never asks
+        for e in (stop_old, stop_new):
+            e.set()
+        await t_old
+        await t_new
+        holder.release()
+    asyncio.run(scenario())
+
+
+def test_other_waiters_leave_the_freed_session_to_the_requester(monkeypatch, tmp_path):
+    run = load_run(monkeypatch, tmp_path, preempt="5")
+    run.request_takeover("newest")
+    calls = []
+
+    async def handoff():
+        calls.append(1)
+        return None
+
+    async def scenario():
+        holder = run.SessionGate(path=tmp_path / "s.lock", preempt_path=tmp_path / "s.preempt")
+        assert await holder.acquire(asyncio.Event()) is True
+        other = run.SessionGate(path=tmp_path / "s.lock", preempt_path=tmp_path / "s.preempt")
+        stop = asyncio.Event()
+        task = asyncio.create_task(other.acquire(stop, alternative=handoff, takeover_key="other"))
+        await asyncio.sleep(1.0)
+        assert calls == []                  # the takeover request is still fresh
+        await asyncio.sleep(3.0)
+        assert calls                        # expired: it may try again
+        stop.set()
+        await task
+        holder.release()
+    asyncio.run(scenario())

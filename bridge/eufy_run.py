@@ -279,6 +279,12 @@ class SessionGate:
                 yield_turn = (PREEMPT_SECONDS and takeover_key is not None
                               and queue and queue[0] != ticket
                               and recently_preempted(takeover_key))
+                # While another camera's takeover request is fresh, only that
+                # camera may pick up the session it freed; otherwise every
+                # waiter races for the parked session and they bump each other.
+                if (PREEMPT_SECONDS and takeover_key is not None
+                        and takeover_request(takeover_key) is not None):
+                    yield_turn = True
                 if (alternative is not None and not yield_turn
                         and time.monotonic() - last_alternative_at >= HANDOFF_POLL):
                     last_alternative_at = time.monotonic()
@@ -301,8 +307,13 @@ class SessionGate:
                 if now - last_preempt_at >= 1.0:
                     self.request_preempt()
                     last_preempt_at = now
+                    # Only the newest waiter may take over. Older waiters are
+                    # viewers the user has already moved on from (or their
+                    # retries); letting them all ask makes cameras bump each
+                    # other in turn.
                     if (PREEMPT_SECONDS and takeover_key is not None
                             and now - started >= PREEMPT_SECONDS
+                            and queue and queue[-1] == ticket
                             and not recently_preempted(takeover_key)):
                         request_takeover(takeover_key)
                 if now - last_log_at >= 5.0:
