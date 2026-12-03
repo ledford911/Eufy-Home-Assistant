@@ -1,5 +1,6 @@
 """Offline tests for "newest camera wins" (preempt_after_seconds)."""
 import asyncio
+import time
 import importlib.util
 import os
 import sys
@@ -214,3 +215,39 @@ def test_bumped_camera_waits_while_the_newer_camera_is_watched(monkeypatch, tmp_
     assert not run.recently_preempted("old", now=1201.0)             # someone else holds it
     run._write_json(run.PREEMPTED_PATH, {"legacy": 1000.0})
     assert run.recently_preempted("legacy", now=1010.0)
+
+
+def test_retries_keep_their_chain_arrival_time(monkeypatch, tmp_path):
+    run = load_run(monkeypatch, tmp_path)
+    t0 = 1_000_000_000_000
+    assert run.chain_start("old", t0) == t0
+    # a retry 5 s later continues the chain
+    assert run.chain_start("old", t0 + 5 * 10**9) == t0
+    # a different camera asked later is newer
+    assert run.chain_start("new", t0 + 6 * 10**9) == t0 + 6 * 10**9
+    # after a quiet gap longer than CHAIN_GAP the camera starts a new chain
+    late = t0 + 5 * 10**9 + int(run.CHAIN_GAP * 1e9) + 1
+    assert run.chain_start("old", late) == late
+
+
+def test_older_chain_never_asks_to_take_over_a_newer_holder(monkeypatch, tmp_path):
+    run = load_run(monkeypatch, tmp_path, preempt="1")
+
+    async def scenario():
+        holder = run.SessionGate(path=tmp_path / "s.lock", preempt_path=tmp_path / "s.preempt")
+        assert await holder.acquire(asyncio.Event()) is True
+        run.chain_start("stale", time.monotonic_ns() - 20 * 10**9)  # chain began earlier...
+        run.chain_start("stale")                                      # ...and is still retrying
+        newer = run.chain_start("watched")
+        run._write_json(run.HOLDER_PATH, {"key": "watched", "at": time.time(), "chain": newer})
+        waiter = run.SessionGate(path=tmp_path / "s.lock", preempt_path=tmp_path / "s.preempt")
+        stop = asyncio.Event()
+        task = asyncio.create_task(waiter.acquire(stop, takeover_key="stale"))
+        for _ in range(4):
+            await asyncio.sleep(0.5)
+            run._write_json(run.HOLDER_PATH, {"key": "watched", "at": time.time(), "chain": newer})
+        assert run.takeover_request("watched") is None
+        stop.set()
+        assert await task is False
+        holder.release()
+    asyncio.run(scenario())

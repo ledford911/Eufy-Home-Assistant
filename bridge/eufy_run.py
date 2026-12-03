@@ -68,6 +68,12 @@ PREEMPT_FRESH = 3.0
 TAKEOVER_PATH = SESSION_LOCK_PATH.with_name("eufy-takeover.json")
 PREEMPTED_PATH = SESSION_LOCK_PATH.with_name("eufy-preempted.json")
 HOLDER_PATH = SESSION_LOCK_PATH.with_name("eufy-holder.json")
+# Request chains: a viewer that keeps reconnecting (HA/go2rtc retry every few
+# seconds) is the same request, not a newer one. A request for a camera within
+# CHAIN_GAP of the previous one for that camera continues its chain and keeps the
+# chain's original arrival time, so retries never count as "newest".
+CHAINS_PATH = SESSION_LOCK_PATH.with_name("eufy-chains.json")
+CHAIN_GAP = 12.0
 HANDOFF_REPLY_TIMEOUT = 12.0
 PARK_TIMEOUT = 4.0
 
@@ -204,10 +210,41 @@ def takeover_request(own_key: str, now: float | None = None) -> str | None:
     return None
 
 
+def chain_start(key: str, now_ns: int | None = None, touch_only: bool = False) -> int:
+    """Arrival time (monotonic ns) of this camera's request chain; updates last-seen."""
+    now_ns = time.monotonic_ns() if now_ns is None else now_ns
+    data = _read_json(CHAINS_PATH)
+    entry = data.get(key)
+    start = now_ns
+    if (isinstance(entry, dict) and isinstance(entry.get("start"), int)
+            and isinstance(entry.get("last"), int)
+            and 0 <= now_ns - entry["last"] < CHAIN_GAP * 1e9):
+        start = entry["start"]
+    elif touch_only:
+        start = now_ns
+    data = {k: v for k, v in data.items()
+            if isinstance(v, dict) and isinstance(v.get("last"), int)
+            and now_ns - v["last"] < 3600 * 1e9}
+    data[key] = {"start": start, "last": now_ns}
+    _write_json(CHAINS_PATH, data)
+    return start
+
+
+def holder_chain(now: float | None = None) -> int | None:
+    """Chain arrival time of the camera holding the session (None if unknown/stale)."""
+    data = _read_json(HOLDER_PATH)
+    at, chain = data.get("at"), data.get("chain")
+    now = time.time() if now is None else now
+    if isinstance(at, (int, float)) and 0 <= now - at < PREEMPT_FRESH and isinstance(chain, int):
+        return chain
+    return None
+
+
 async def watch_takeover(own_key: str, stop_event: asyncio.Event) -> None:
     """While we hold the session, step aside when a newer camera asks for it."""
     while not stop_event.is_set():
-        _write_json(HOLDER_PATH, {"key": own_key, "at": time.time()})
+        own_chain = chain_start(own_key, touch_only=True)
+        _write_json(HOLDER_PATH, {"key": own_key, "at": time.time(), "chain": own_chain})
         other = takeover_request(own_key)
         if other is not None:
             mark_preempted(own_key, by=other)
@@ -283,8 +320,11 @@ class SessionGate:
 
         # Monotonic, so a wall-clock step cannot reorder waiters.
         pid = os.getpid()
+        arrival = time.monotonic_ns()
+        if PREEMPT_SECONDS and takeover_key is not None:
+            arrival = chain_start(takeover_key, arrival)
         ticket = self.queue_dir / (
-            f"{time.monotonic_ns():020d}-{pid}-{_process_start(pid)}-{id(self):x}.ticket"
+            f"{arrival:020d}-{pid}-{_process_start(pid)}-{id(self):x}.ticket"
         )
         acquired = False
         last_preempt_at = 0.0
@@ -329,6 +369,9 @@ class SessionGate:
                 if now - last_preempt_at >= 1.0:
                     self.request_preempt()
                     last_preempt_at = now
+                    if PREEMPT_SECONDS and takeover_key is not None:
+                        chain_start(takeover_key)   # keep this request's chain alive
+                    held_by = holder_chain() if PREEMPT_SECONDS else None
                     # Only the newest waiter may take over. Older waiters are
                     # viewers the user has already moved on from (or their
                     # retries); letting them all ask makes cameras bump each
@@ -336,6 +379,7 @@ class SessionGate:
                     if (PREEMPT_SECONDS and takeover_key is not None
                             and now - started >= PREEMPT_SECONDS
                             and queue and queue[-1] == ticket
+                            and (held_by is None or arrival > held_by)
                             and not recently_preempted(takeover_key)):
                         request_takeover(takeover_key)
                 if now - last_log_at >= 5.0:
